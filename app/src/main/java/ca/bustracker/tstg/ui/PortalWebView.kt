@@ -261,6 +261,11 @@ private fun handleNavigation(context: Context, target: Uri): Boolean {
         ) {
             return false
         }
+    } else if (scheme != "mailto" && scheme != "tel") {
+        // Page content chooses these links, so never hand other apps an
+        // unexpected scheme (intent:, content:, a custom deep link). Schemes
+        // the page handles itself stay in the WebView; the rest are dropped.
+        return scheme !in setOf("javascript", "data", "blob")
     }
     return runCatching {
         context.startActivity(Intent(Intent.ACTION_VIEW, target))
