@@ -7,8 +7,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
@@ -19,6 +18,10 @@ jobs:
     name: Build, test, and lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      # The ID, not the URL: GitHub drops outputs that contain a secret's value,
+      # and a signing secret can match the repository name in the URL.
+      debug-apk-id: ${{ steps.debug-apk.outputs.artifact-id }}
 
     steps:
       - name: Check out repository
@@ -97,17 +100,45 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: |
+            app/build/reports/lint-results-debug.html
+            app/build/test-results/testDebugUnitTest
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Only the two jobs below can write to the repository. Neither checks out or
+  # runs the project's code.
+  publish:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download APKs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bus-tracker-*
+          path: apks
+
       - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
 
           version="${GITHUB_REF_NAME#v}"
           debug_apk="$RUNNER_TEMP/bustracker-${version}-debug.apk"
-          release_source="$(find app/build/outputs/apk/release -name '*.apk' -print -quit)"
-          cp app/build/outputs/apk/debug/app-debug.apk "$debug_apk"
+          release_source="$(find apks/bus-tracker-release -name '*.apk' -print -quit)"
+          cp apks/bus-tracker-debug/app-debug.apk "$debug_apk"
 
           signed=true
           if [[ -z "$release_source" || "$release_source" == *unsigned* ]]; then
@@ -133,23 +164,33 @@ jobs:
               --verify-tag
           fi
 
+  comment:
+    name: Comment test APK
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
       - name: Comment test APK on pull request
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          ARTIFACT_URL: ${{ steps.debug-apk.outputs.artifact-url }}
+          ARTIFACT_ID: ${{ needs.build.outputs.debug-apk-id }}
         run: |
           set -euo pipefail
 
           sha="${PR_HEAD_SHA:0:7}"
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          artifact_url="${run_url}/artifacts/${ARTIFACT_ID:?}"
 
           # Keep one comment per PR and update it when a new build is uploaded.
           marker="<!-- bustracker-pr-release -->"
           body="$(printf '%s\nTest APK for %s: [download the artifact](%s) ([workflow run](%s))' \
-            "$marker" "$sha" "$ARTIFACT_URL" "$run_url")"
+            "$marker" "$sha" "$artifact_url" "$run_url")"
           comment_id="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
             --jq ".[] | select(.body | contains(\"${marker}\")) | .id" | head -n 1 || true)"
           if [[ -n "$comment_id" ]]; then
@@ -158,14 +199,3 @@ jobs:
           else
             gh pr comment "$PR_NUMBER" --body "$body" >/dev/null
           fi
-
-      - name: Upload reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: reports
-          path: |
-            app/build/reports/lint-results-debug.html
-            app/build/test-results/testDebugUnitTest
-          if-no-files-found: ignore
-          retention-days: 14
