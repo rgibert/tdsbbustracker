@@ -19,7 +19,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
-      debug-apk-url: ${{ steps.debug-apk.outputs.artifact-url }}
+      # The ID, not the URL: GitHub drops outputs that contain a secret's value,
+      # and a signing secret can match the repository name in the URL.
+      debug-apk-id: ${{ steps.debug-apk.outputs.artifact-id }}
 
     steps:
       - name: Check out repository
@@ -177,17 +179,18 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          ARTIFACT_URL: ${{ needs.build.outputs.debug-apk-url }}
+          ARTIFACT_ID: ${{ needs.build.outputs.debug-apk-id }}
         run: |
           set -euo pipefail
 
           sha="${PR_HEAD_SHA:0:7}"
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          artifact_url="${run_url}/artifacts/${ARTIFACT_ID:?}"
 
           # Keep one comment per PR and update it when a new build is uploaded.
           marker="<!-- bustracker-pr-release -->"
           body="$(printf '%s\nTest APK for %s: [download the artifact](%s) ([workflow run](%s))' \
-            "$marker" "$sha" "$ARTIFACT_URL" "$run_url")"
+            "$marker" "$sha" "$artifact_url" "$run_url")"
           comment_id="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
             --jq ".[] | select(.body | contains(\"${marker}\")) | .id" | head -n 1 || true)"
           if [[ -n "$comment_id" ]]; then
