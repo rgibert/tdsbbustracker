@@ -43,8 +43,12 @@ class BusPlannerClient(
     /**
      * Signs in and confirms that the portal actually opened the student page.
      * Throws [LoginException] for bad credentials or a changed login flow.
+     *
+     * The login URL's ReturnUrl sends the browser straight to the student
+     * details page, so that page is returned when the redirect lands on it.
+     * Callers can use it instead of downloading the same page again.
      */
-    fun login(email: String, password: String, remember: Boolean = true) {
+    fun login(email: String, password: String, remember: Boolean = true): PortalPage? {
         val loginUrl = Constants.LOGIN_URL
 
         val loginPage = execute(
@@ -70,7 +74,7 @@ class BusPlannerClient(
             .build()
 
         val response = executeRaw(postRequest)
-        response.use { result ->
+        return response.use { result ->
             if (!result.isSuccessful) {
                 throw PortalHttpException("The portal returned HTTP ${result.code}. Try again in a moment.")
             }
@@ -82,6 +86,11 @@ class BusPlannerClient(
                     BusPlannerParser.extractLoginError(html)
                         ?: "Sign-in failed. Check your email and password.",
                 )
+            }
+            if (result.request.url.encodedPath.equals(CHILD_PAGE_PATH, ignoreCase = true)) {
+                PortalPage(html = html, url = finalUrl)
+            } else {
+                null
             }
         }
     }
@@ -104,8 +113,14 @@ class BusPlannerClient(
      * Loads [url]; if it is showing a different student than [studentId],
      * replays the portal's "Select student" postback and returns that page.
      */
-    private fun fetchForStudent(url: String, studentId: String?): PortalPage {
-        val page = fetchPage(url)
+    private fun fetchForStudent(url: String, studentId: String?): PortalPage =
+        switchStudent(fetchPage(url), studentId)
+
+    /**
+     * Returns [page] if it already shows [studentId]; otherwise replays the
+     * portal's "Select student" postback from it and returns the result.
+     */
+    fun switchStudent(page: PortalPage, studentId: String?): PortalPage {
         if (studentId.isNullOrBlank()) return page
         val form = BusPlannerParser.studentSwitchForm(page.html, page.url, studentId)
             ?: return page
@@ -231,6 +246,8 @@ class BusPlannerClient(
     }
 
     companion object {
+        private val CHILD_PAGE_PATH = Constants.CHILD_PAGE_URL.removePrefix(Constants.BASE_URL)
+
         private const val HTML_ACCEPT =
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
     }

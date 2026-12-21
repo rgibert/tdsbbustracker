@@ -18,6 +18,8 @@ import ca.bustracker.tstg.util.DebugExport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -62,38 +64,56 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var refreshJob: Job? = null
     private var reloginInProgress = false
 
+    // Only a cheap preferences check runs here, on the main thread. Decrypting
+    // the saved password needs the Android Keystore, which can take a while on
+    // a cold start, so that happens on a background thread in bootstrap().
     private val _state = MutableStateFlow(
-        AppUiState(
-            autoRefreshSeconds = prefs.autoRefreshSeconds,
-            compactPortal = prefs.compactPortal,
-            themeMode = prefs.themeMode,
-            selectedStudentId = prefs.selectedStudentId,
-            savedEmail = secureStore.load()?.email,
-            hasSavedCredentials = secureStore.hasCredentials(),
-        ),
+        secureStore.hasCredentials().let { hasSaved ->
+            AppUiState(
+                phase = if (hasSaved) AppPhase.Booting else AppPhase.Login,
+                autoRefreshSeconds = prefs.autoRefreshSeconds,
+                compactPortal = prefs.compactPortal,
+                themeMode = prefs.themeMode,
+                selectedStudentId = prefs.selectedStudentId,
+                hasSavedCredentials = hasSaved,
+            )
+        },
     )
     val state = _state.asStateFlow()
 
     init {
-        bootstrap()
-    }
-
-    private fun bootstrap() {
-        val credentials = secureStore.load()
-        if (credentials == null) {
-            _state.update { it.copy(phase = AppPhase.Login) }
-            return
+        if (_state.value.hasSavedCredentials) {
+            startSavedLogin { it.copy(phase = AppPhase.Login, busy = false) }
         }
-        startLogin(
-            email = credentials.email,
-            password = credentials.password,
-            remember = true,
-            auto = true,
-        )
     }
 
     fun login(email: String, password: String, remember: Boolean) {
         startLogin(email.trim(), password, remember, auto = false)
+    }
+
+    /**
+     * Decrypts the saved credentials off the main thread and signs in with
+     * them. [onMissing] updates the state when they can't be read.
+     */
+    private fun startSavedLogin(onMissing: (AppUiState) -> AppUiState) {
+        loginJob?.cancel()
+        reloginInProgress = true
+        _state.update { it.copy(phase = AppPhase.Booting, busy = true, error = null) }
+        loginJob = viewModelScope.launch {
+            val credentials = withContext(Dispatchers.IO) { secureStore.load() }
+            if (credentials == null) {
+                reloginInProgress = false
+                _state.update { onMissing(it.copy(hasSavedCredentials = false)) }
+                return@launch
+            }
+            _state.update { it.copy(savedEmail = credentials.email) }
+            runLogin(
+                email = credentials.email,
+                password = credentials.password,
+                remember = true,
+                auto = true,
+            )
+        }
     }
 
     private fun startLogin(
@@ -105,67 +125,76 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         loginJob?.cancel()
         reloginInProgress = auto
         loginJob = viewModelScope.launch {
-            _state.update {
-                it.copy(
-                    phase = if (auto) AppPhase.Booting else AppPhase.Login,
-                    busy = true,
-                    error = null,
-                )
+            runLogin(email, password, remember, auto)
+        }
+    }
+
+    private suspend fun runLogin(
+        email: String,
+        password: String,
+        remember: Boolean,
+        auto: Boolean,
+    ) {
+        _state.update {
+            it.copy(
+                phase = if (auto) AppPhase.Booting else AppPhase.Login,
+                busy = true,
+                error = null,
+            )
+        }
+        runCatching {
+            val landing = withContext(Dispatchers.IO) {
+                client.login(email, password, remember)
             }
-            runCatching {
-                val pages = withContext(Dispatchers.IO) {
-                    client.login(email, password, remember)
-                    fetchPages(prefs.selectedStudentId)
-                }
-                val info = withContext(Dispatchers.Default) {
-                    runCatching { BusPlannerParser.parsePages(pages) }
-                        .getOrDefault(ChildInfo())
-                }
-                val saved = runCatching {
-                    withContext(Dispatchers.IO) {
-                        if (remember) {
-                            secureStore.save(Credentials(email, password))
-                        } else {
-                            secureStore.clear()
-                        }
-                        remember && secureStore.hasCredentials()
+            val pages = fetchPages(prefs.selectedStudentId, landing)
+            val info = withContext(Dispatchers.Default) {
+                runCatching { BusPlannerParser.parsePages(pages) }
+                    .getOrDefault(ChildInfo())
+            }
+            val saved = runCatching {
+                withContext(Dispatchers.IO) {
+                    if (remember) {
+                        secureStore.save(Credentials(email, password))
+                    } else {
+                        secureStore.clear()
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException) throw error
-                }.getOrDefault(false)
-                info to saved
-            }.onSuccess { (info, saved) ->
-                _state.update {
-                    it.copy(
-                        phase = AppPhase.Main,
-                        savedEmail = if (saved) email else null,
-                        hasSavedCredentials = saved,
-                        child = info,
-                        lastUpdatedMillis = System.currentTimeMillis(),
-                        busy = false,
-                        error = null,
-                        sessionGeneration = it.sessionGeneration + 1,
-                    )
+                    remember && secureStore.hasCredentials()
                 }
             }.onFailure { error ->
                 if (error is CancellationException) throw error
-                // A stored password that no longer works should not cause a
-                // login loop on every launch. Keep the email for convenience.
-                if (auto && error is LoginException) {
-                    secureStore.clear()
-                }
-                _state.update {
-                    it.copy(
-                        phase = AppPhase.Login,
-                        savedEmail = if (auto) email else it.savedEmail,
-                        hasSavedCredentials = secureStore.hasCredentials(),
-                        busy = false,
-                        error = friendlyError(error),
-                    )
-                }
+            }.getOrDefault(false)
+            info to saved
+        }.onSuccess { (info, saved) ->
+            _state.update {
+                it.copy(
+                    phase = AppPhase.Main,
+                    savedEmail = if (saved) email else null,
+                    hasSavedCredentials = saved,
+                    child = info,
+                    lastUpdatedMillis = System.currentTimeMillis(),
+                    busy = false,
+                    error = null,
+                    sessionGeneration = it.sessionGeneration + 1,
+                )
             }
-            reloginInProgress = false
+        }.onFailure { error ->
+            if (error is CancellationException) throw error
+            // A stored password that no longer works should not cause a
+            // login loop on every launch. Keep the email for convenience.
+            if (auto && error is LoginException) {
+                secureStore.clear()
+            }
+            _state.update {
+                it.copy(
+                    phase = AppPhase.Login,
+                    savedEmail = if (auto) email else it.savedEmail,
+                    hasSavedCredentials = secureStore.hasCredentials(),
+                    busy = false,
+                    error = friendlyError(error),
+                )
+            }
         }
+        reloginInProgress = false
     }
 
     /**
@@ -173,22 +202,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * a dropped connection), without making the user retype the password.
      */
     fun loginWithSaved() {
-        val credentials = secureStore.load()
-        if (credentials == null) {
-            _state.update {
-                it.copy(
-                    hasSavedCredentials = false,
-                    error = "Saved credentials are no longer available. Enter your password again.",
-                )
-            }
-            return
+        startSavedLogin {
+            it.copy(
+                phase = AppPhase.Login,
+                busy = false,
+                error = "Saved credentials are no longer available. Enter your password again.",
+            )
         }
-        startLogin(
-            email = credentials.email,
-            password = credentials.password,
-            remember = true,
-            auto = true,
-        )
     }
 
     /**
@@ -220,14 +240,30 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         launchRefresh(silent = false)
     }
 
-    private fun fetchPages(studentId: String?): List<PortalPage> {
-        val child = client.fetchChildPage(studentId)
+    /**
+     * Fetches the student details and live map pages at the same time.
+     * [landing] is the student page the login redirect already returned, so
+     * it does not have to be downloaded again.
+     */
+    private suspend fun fetchPages(
+        studentId: String?,
+        landing: PortalPage? = null,
+    ): List<PortalPage> = coroutineScope {
         // The live page is optional: the summary still works if TSTG has
         // temporarily disabled Where's My Bus.
-        val live = runCatching { client.fetchLivePage(studentId) }
-            .onFailure { if (it is CancellationException) throw it }
-            .getOrNull()
-        return listOfNotNull(child, live)
+        val live = async(Dispatchers.IO) {
+            runCatching { client.fetchLivePage(studentId) }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrNull()
+        }
+        val child = withContext(Dispatchers.IO) {
+            if (landing != null) {
+                client.switchStudent(landing, studentId)
+            } else {
+                client.fetchChildPage(studentId)
+            }
+        }
+        listOfNotNull(child, live.await())
     }
 
     private fun launchRefresh(silent: Boolean) {
@@ -241,9 +277,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             runCatching {
-                val pages = withContext(Dispatchers.IO) {
-                    fetchPages(_state.value.selectedStudentId)
-                }
+                val pages = fetchPages(_state.value.selectedStudentId)
                 val info = withContext(Dispatchers.Default) {
                     runCatching { BusPlannerParser.parsePages(pages) }
                         .getOrDefault(ChildInfo())
@@ -275,23 +309,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun relogin() {
         if (reloginInProgress) return
-        val credentials = secureStore.load()
-        if (credentials == null) {
-            _state.update {
-                it.copy(
-                    phase = AppPhase.Login,
-                    busy = false,
-                    error = "Your portal session expired. Please sign in again.",
-                )
-            }
-            return
+        startSavedLogin {
+            it.copy(
+                phase = AppPhase.Login,
+                busy = false,
+                error = "Your portal session expired. Please sign in again.",
+            )
         }
-        startLogin(
-            email = credentials.email,
-            password = credentials.password,
-            remember = true,
-            auto = true,
-        )
     }
 
     fun cancelAutoLogin() {
